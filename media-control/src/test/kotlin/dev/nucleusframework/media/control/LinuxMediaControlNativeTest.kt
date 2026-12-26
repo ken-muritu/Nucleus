@@ -2,11 +2,14 @@ package dev.nucleusframework.media.control
 
 import dev.nucleusframework.core.runtime.Platform
 import dev.nucleusframework.media.control.linux.NativeLinuxBridge
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class LinuxMediaControlNativeTest {
@@ -40,6 +43,63 @@ class LinuxMediaControlNativeTest {
             assertNotEquals(trackId(cleared), trackId(publish(song)))
         } finally {
             NativeLinuxBridge.nativeStopListening()
+        }
+    }
+
+    @Test
+    fun `loop status and shuffle are optional, readable and writable`() {
+        if (Platform.Current != Platform.Linux || System.getenv("DBUS_SESSION_BUS_ADDRESS").isNullOrBlank()) return
+        assertTrue(NativeLinuxBridge.isLoaded)
+        val events = LinkedBlockingQueue<String>()
+        NativeLinuxBridge.nativeConfigure(BUS_NAME, "Nucleus mode test")
+        try {
+            assertTrue(NativeLinuxBridge.attach { events.add(it) })
+            assertFalse(player("GetAll").second.contains("LoopStatus"))
+            assertNotEquals(0, player("Set", "Shuffle", "<true>").first)
+
+            MediaControlService.setPlaybackModes(MediaPlaybackModes(MediaLoopStatus.TRACK, shuffle = false))
+            assertTrue(player("Get", "LoopStatus").second.contains("'Track'"))
+            assertTrue(player("Get", "Shuffle").second.contains("false"))
+
+            assertEquals(0, player("Set", "LoopStatus", "<'Playlist'>").first)
+            assertEquals("{\"type\":\"set_loop_status\",\"loopStatus\":\"Playlist\"}", events.poll(3, TimeUnit.SECONDS))
+            assertEquals(0, player("Set", "Shuffle", "<true>").first)
+            assertEquals("{\"type\":\"set_shuffle\",\"shuffle\":true}", events.poll(3, TimeUnit.SECONDS))
+
+            val (code, output) = player("Set", "LoopStatus", "<'Forever'>")
+            assertNotEquals(0, code, output)
+            assertTrue(output.contains("InvalidArgs"), output)
+            assertNull(events.poll())
+        } finally {
+            NativeLinuxBridge.detach()
+        }
+    }
+
+    private fun player(
+        method: String,
+        vararg args: String,
+    ): Pair<Int, String> {
+        val process =
+            ProcessBuilder(
+                "gdbus",
+                "call",
+                "--session",
+                "--timeout",
+                "3",
+                "--dest",
+                BUS_NAME,
+                "--object-path",
+                "/org/mpris/MediaPlayer2",
+                "--method",
+                "org.freedesktop.DBus.Properties.$method",
+                "org.mpris.MediaPlayer2.Player",
+                *args,
+            ).redirectErrorStream(true).start()
+        try {
+            assertTrue(process.waitFor(5, TimeUnit.SECONDS), "$method timed out")
+            return process.exitValue() to process.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            process.destroyForcibly()
         }
     }
 
