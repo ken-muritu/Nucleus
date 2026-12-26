@@ -65,6 +65,13 @@ internal object NativeLinuxBridge {
 
     @JvmStatic
     @NativeImageAccess(jni = true)
+    external fun nativeSetPlaybackModes(
+        loopStatus: Int,
+        shuffle: Int,
+    )
+
+    @JvmStatic
+    @NativeImageAccess(jni = true)
     external fun nativeStartListening(): Boolean
 
     @JvmStatic

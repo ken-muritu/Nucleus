@@ -34,6 +34,9 @@
 #define STATUS_PAUSED  1
 #define STATUS_PLAYING 2
 
+/* Indexed by MediaLoopStatus.ordinal */
+static const char *const loop_status_names[] = { "None", "Track", "Playlist" };
+
 #define NAME_ACQUISITION_TIMEOUT_SECONDS 10
 #define SEEK_THRESHOLD_US 100000
 
@@ -80,6 +83,8 @@ static const gchar mpris_player_xml[] =
     "    <property name='Rate' type='d' access='readwrite'/>"
     "    <property name='Metadata' type='a{sv}' access='read'/>"
     "    <property name='Volume' type='d' access='readwrite'/>"
+    "    <property name='LoopStatus' type='s' access='readwrite'/>"
+    "    <property name='Shuffle' type='b' access='readwrite'/>"
     "    <property name='Position' type='x' access='read'/>"
     "    <property name='MinimumRate' type='d' access='read'/>"
     "    <property name='MaximumRate' type='d' access='read'/>"
@@ -116,6 +121,9 @@ static gint64  g_position_updated_us = 0;
 static gboolean g_seek_pending = FALSE;
 static gint    g_status      = STATUS_STOPPED;
 static gdouble g_volume      = 1.0;
+/* -1 until the app publishes a value: the optional property is then absent */
+static gint    g_loop_status = -1;
+static gint    g_shuffle     = -1;
 static guint64 g_track_counter = 0;
 
 /* Thread & GDBus */
@@ -264,6 +272,18 @@ static void dispatch_event_volume(gdouble volume) {
     snprintf(buf, sizeof(buf), "{\"type\":\"set_volume\",\"volume\":%s}", number);
 
     jstring js = (*env)->NewStringUTF(env, buf);
+    (*env)->CallStaticVoidMethod(env, g_bridge_class, g_on_event_method, js);
+    nucleus_jni_clear_exception(env);
+    (*env)->DeleteLocalRef(env, js);
+    release_env(attached);
+}
+
+static void dispatch_event_json(const char *json) {
+    int attached = 0;
+    JNIEnv *env = get_env(&attached);
+    if (!env || !ensure_callback_ids(env)) { release_env(attached); return; }
+
+    jstring js = (*env)->NewStringUTF(env, json);
     (*env)->CallStaticVoidMethod(env, g_bridge_class, g_on_event_method, js);
     nucleus_jni_clear_exception(env);
     (*env)->DeleteLocalRef(env, js);
@@ -547,6 +567,20 @@ static GVariant *player_get_property(
         pthread_mutex_unlock(&g_state_mutex);
         return v;
     }
+    if (g_strcmp0(prop, "LoopStatus") == 0 || g_strcmp0(prop, "Shuffle") == 0) {
+        gboolean is_loop = g_strcmp0(prop, "LoopStatus") == 0;
+        pthread_mutex_lock(&g_state_mutex);
+        gint mode = is_loop ? g_loop_status : g_shuffle;
+        pthread_mutex_unlock(&g_state_mutex);
+        if (mode < 0) {
+            /* GetAll passes a NULL error and leaves the property out */
+            g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_NOT_SUPPORTED,
+                        "%s is not supported", prop);
+            return NULL;
+        }
+        return is_loop ? g_variant_new_string(loop_status_names[mode])
+                       : g_variant_new_boolean(mode);
+    }
     if (g_strcmp0(prop, "Position") == 0) {
         pthread_mutex_lock(&g_state_mutex);
         GVariant *v = g_variant_new_int64(current_position_locked(g_get_monotonic_time()));
@@ -573,7 +607,38 @@ static gboolean player_set_property(
     const gchar *iface, const gchar *prop, GVariant *value,
     GError **error, gpointer user_data)
 {
-    (void)conn; (void)sender; (void)path; (void)iface; (void)user_data; (void)error;
+    (void)conn; (void)sender; (void)path; (void)iface; (void)user_data;
+    if (g_strcmp0(prop, "LoopStatus") == 0 || g_strcmp0(prop, "Shuffle") == 0) {
+        gboolean is_loop = g_strcmp0(prop, "LoopStatus") == 0;
+        pthread_mutex_lock(&g_state_mutex);
+        gint mode = is_loop ? g_loop_status : g_shuffle;
+        pthread_mutex_unlock(&g_state_mutex);
+        if (mode < 0) {
+            g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_NOT_SUPPORTED,
+                        "%s is not supported", prop);
+            return FALSE;
+        }
+        /* State changes only when the app publishes it back */
+        if (!is_loop) {
+            dispatch_event_json(g_variant_get_boolean(value)
+                ? "{\"type\":\"set_shuffle\",\"shuffle\":true}"
+                : "{\"type\":\"set_shuffle\",\"shuffle\":false}");
+            return TRUE;
+        }
+        const gchar *requested = g_variant_get_string(value, NULL);
+        for (size_t i = 0; i < G_N_ELEMENTS(loop_status_names); i++) {
+            if (g_strcmp0(requested, loop_status_names[i]) == 0) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "{\"type\":\"set_loop_status\",\"loopStatus\":\"%s\"}",
+                         loop_status_names[i]);
+                dispatch_event_json(buf);
+                return TRUE;
+            }
+        }
+        g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+                    "Invalid LoopStatus: %s", requested);
+        return FALSE;
+    }
     if (g_strcmp0(prop, "Volume") == 0) {
         gdouble v = g_variant_get_double(value);
         if (v < 0.0) v = 0.0;
@@ -801,6 +866,34 @@ Java_dev_nucleusframework_media_control_linux_NativeLinuxBridge_nativeSetVolume(
 
     if (changed) {
         schedule_prop_change("Volume", g_variant_new_double(volume));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_nucleusframework_media_control_linux_NativeLinuxBridge_nativeSetPlaybackModes(
+    JNIEnv *env, jclass clazz, jint loop_status, jint shuffle)
+{
+    (void)env; (void)clazz;
+    int loop_changed = 0;
+    int shuffle_changed = 0;
+    pthread_mutex_lock(&g_state_mutex);
+    if (loop_status >= 0 && loop_status < (jint)G_N_ELEMENTS(loop_status_names) &&
+        loop_status != g_loop_status) {
+        g_loop_status = loop_status;
+        loop_changed = 1;
+    }
+    if (shuffle >= 0 && (shuffle != 0) != g_shuffle) {
+        g_shuffle = shuffle != 0;
+        shuffle_changed = 1;
+    }
+    pthread_mutex_unlock(&g_state_mutex);
+
+    if (loop_changed) {
+        schedule_prop_change("LoopStatus",
+            g_variant_new_string(loop_status_names[loop_status]));
+    }
+    if (shuffle_changed) {
+        schedule_prop_change("Shuffle", g_variant_new_boolean(shuffle != 0));
     }
 }
 

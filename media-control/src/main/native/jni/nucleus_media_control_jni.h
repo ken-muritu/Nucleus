@@ -25,6 +25,9 @@ JNIEXPORT void JNICALL Java_dev_nucleusframework_media_control_linux_NativeLinux
 /* nativeSetVolume(D)V */
 JNIEXPORT void JNICALL Java_dev_nucleusframework_media_control_linux_NativeLinuxBridge_nativeSetVolume(JNIEnv *, jclass, jdouble);
 
+/* nativeSetPlaybackModes(II)V */
+JNIEXPORT void JNICALL Java_dev_nucleusframework_media_control_linux_NativeLinuxBridge_nativeSetPlaybackModes(JNIEnv *, jclass, jint, jint);
+
 /* nativeStartListening()Z */
 JNIEXPORT jboolean JNICALL Java_dev_nucleusframework_media_control_linux_NativeLinuxBridge_nativeStartListening(JNIEnv *, jclass);
 

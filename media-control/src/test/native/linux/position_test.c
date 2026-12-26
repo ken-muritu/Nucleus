@@ -5,6 +5,7 @@ static gint64 now_us;
 static int seeked_count;
 static gint64 last_seeked_us;
 static int status_changed_count;
+static int mode_changed_count;
 
 static gint64 test_monotonic_time(void) {
     return now_us;
@@ -27,6 +28,14 @@ static gboolean capture_signal(
         if (status) {
             status_changed_count++;
             g_variant_unref(status);
+        }
+        const char *modes[] = { "LoopStatus", "Shuffle" };
+        for (int i = 0; i < 2; i++) {
+            GVariant *mode = g_variant_lookup_value(changed, modes[i], NULL);
+            if (mode) {
+                mode_changed_count++;
+                g_variant_unref(mode);
+            }
         }
         g_variant_unref(changed);
     }
@@ -74,6 +83,12 @@ static void request_seek(const char *method, GVariant *parameters) {
     g_variant_ref_sink(parameters);
     player_handle_method(NULL, NULL, NULL, NULL, method, parameters, NULL, NULL);
     g_variant_unref(parameters);
+    drain_signals();
+}
+
+static void publish_modes(jint loop_status, jint shuffle) {
+    Java_dev_nucleusframework_media_control_linux_NativeLinuxBridge_nativeSetPlaybackModes(
+        NULL, NULL, loop_status, shuffle);
     drain_signals();
 }
 
@@ -199,6 +214,34 @@ static void extrapolation_stops_at_track_length(void) {
     g_assert_cmpint(read_position(), ==, 2200000);
 }
 
+static void set_mode_fails(const char *prop, GVariant *value, GDBusError code) {
+    g_variant_ref_sink(value);
+    GError *error = NULL;
+    g_assert_false(player_set_property(NULL, NULL, NULL, NULL, prop, value, &error, NULL));
+    g_assert_error(error, G_DBUS_ERROR, (int)code);
+    g_error_free(error);
+    g_variant_unref(value);
+}
+
+static void modes_emit_only_real_changes(void) {
+    reset();
+    mode_changed_count = 0;
+    g_assert_null(player_get_property(NULL, NULL, NULL, NULL, "Shuffle", NULL, NULL));
+    set_mode_fails("LoopStatus", g_variant_new_string("Track"), G_DBUS_ERROR_NOT_SUPPORTED);
+
+    publish_modes(-1, -1);
+    g_assert_cmpint(mode_changed_count, ==, 0);
+    publish_modes(0, 0);
+    g_assert_cmpint(mode_changed_count, ==, 2);
+    publish_modes(0, 0);
+    publish_modes(-1, -1);
+    g_assert_cmpint(mode_changed_count, ==, 2);
+    publish_modes(2, 0);
+    g_assert_cmpint(mode_changed_count, ==, 3);
+
+    set_mode_fails("LoopStatus", g_variant_new_string("Forever"), G_DBUS_ERROR_INVALID_ARGS);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     static const struct JNIInvokeInterface_ vm_functions = { .GetEnv = unavailable_env };
@@ -212,6 +255,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/mpris/position/discontinuities", discontinuities_emit_once);
     g_test_add_func("/mpris/position/explicit-seeks", explicit_seeks_below_threshold_emit_once);
     g_test_add_func("/mpris/position/track-length", extrapolation_stops_at_track_length);
+    g_test_add_func("/mpris/modes/real-changes-only", modes_emit_only_real_changes);
     int result = g_test_run();
     g_conn = NULL;
     g_main_context_unref(g_ctx);

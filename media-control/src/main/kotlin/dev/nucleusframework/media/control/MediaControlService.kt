@@ -39,6 +39,9 @@ public object MediaControlService {
      */
     public fun isAvailable(): Boolean = backend !== NoopBackend
 
+    @Volatile
+    private var modeListener: ((MediaPlaybackModeRequest) -> Unit)? = null
+
     /**
      * Configure the media player identity.
      *
@@ -106,6 +109,29 @@ public object MediaControlService {
     }
 
     /**
+     * Publish the repeat and shuffle modes. Linux (MPRIS) only; a no-op on macOS and Windows.
+     *
+     * MPRIS `LoopStatus` and `Shuffle` are optional: each one is exposed to clients only once a
+     * non-null value has been published, so players that never call this show no such controls.
+     * A client's change is reported to [setPlaybackModeListener]; publish the new value here once
+     * it is applied.
+     */
+    public fun setPlaybackModes(modes: MediaPlaybackModes) {
+        backend.setPlaybackModes(
+            loopStatus = modes.loopStatus?.ordinal ?: -1,
+            shuffle = modes.shuffle?.let { if (it) 1 else 0 } ?: -1,
+        )
+    }
+
+    /**
+     * Listen for repeat and shuffle changes requested by the OS (Linux only). Requests arrive on
+     * the UI thread while [attach] is active. Pass null to remove the listener; [detach] also does.
+     */
+    public fun setPlaybackModeListener(listener: ((MediaPlaybackModeRequest) -> Unit)?) {
+        modeListener = listener
+    }
+
+    /**
      * Listen for control events from the OS (play, pause, seek, next, previous...).
      *
      * The callback is dispatched on the host's UI thread — safe to mutate Compose state directly.
@@ -118,7 +144,13 @@ public object MediaControlService {
      */
     public fun attach(callback: (MediaControlEvent) -> Unit) {
         backend.attach { raw ->
-            val event = parseEvent(raw) ?: return@attach
+            val dto = runCatching { json.decodeFromString<EventDto>(raw) }.getOrNull() ?: return@attach
+            val request = dto.modeRequest()
+            if (request != null) {
+                NucleusUiThread.post { modeListener?.invoke(request) }
+                return@attach
+            }
+            val event = parseEvent(dto) ?: return@attach
             NucleusUiThread.post { callback(event) }
         }
     }
@@ -129,6 +161,7 @@ public object MediaControlService {
      */
     public fun detach() {
         backend.detach()
+        modeListener = null
     }
 
     @Serializable
@@ -138,11 +171,24 @@ public object MediaControlService {
         val positionUs: Long? = null,
         val volume: Double? = null,
         val uri: String? = null,
-    )
+        val loopStatus: String? = null,
+        val shuffle: Boolean? = null,
+    ) {
+        fun modeRequest(): MediaPlaybackModeRequest? =
+            when (type) {
+                "set_loop_status" ->
+                    MediaLoopStatus.entries
+                        .firstOrNull { it.name.equals(loopStatus, ignoreCase = true) }
+                        ?.let { MediaPlaybackModeRequest.SetLoopStatus(it) }
 
-    private fun parseEvent(raw: String): MediaControlEvent? {
-        val dto = runCatching { json.decodeFromString<EventDto>(raw) }.getOrNull() ?: return null
-        return when (dto.type) {
+                "set_shuffle" -> shuffle?.let { MediaPlaybackModeRequest.SetShuffle(it) }
+
+                else -> null
+            }
+    }
+
+    private fun parseEvent(dto: EventDto): MediaControlEvent? =
+        when (dto.type) {
             "play" -> MediaControlEvent.Play
             "pause" -> MediaControlEvent.Pause
             "toggle" -> MediaControlEvent.Toggle
@@ -157,7 +203,6 @@ public object MediaControlService {
             "quit" -> MediaControlEvent.Quit
             else -> null
         }
-    }
 
     private const val MICROS_PER_MS = 1000L
 
@@ -206,6 +251,11 @@ public object MediaControlService {
 
         fun setVolume(volume: Double)
 
+        fun setPlaybackModes(
+            loopStatus: Int,
+            shuffle: Int,
+        ) = Unit
+
         fun attach(rawCallback: (String) -> Unit)
 
         fun detach()
@@ -233,6 +283,11 @@ public object MediaControlService {
         ) = NativeLinuxBridge.nativeSetPlaybackState(status, positionMs)
 
         override fun setVolume(volume: Double) = NativeLinuxBridge.nativeSetVolume(volume)
+
+        override fun setPlaybackModes(
+            loopStatus: Int,
+            shuffle: Int,
+        ) = NativeLinuxBridge.nativeSetPlaybackModes(loopStatus, shuffle)
 
         override fun attach(rawCallback: (String) -> Unit) {
             NativeLinuxBridge.attach(rawCallback)
